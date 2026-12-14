@@ -34,28 +34,47 @@ ALLOWED_ORIGINS=https://labs.example.com
 
 `GITHUB_FORCE_SECURE=true` is required when the API is served over HTTPS; otherwise browsers reject the `session` and `oauth_state` cookies.
 
+## Frontend and API on different sites (e.g. Vercel)
+
+The session cookie is `SameSite=Lax`. Browsers only send it on `fetch` and `EventSource` requests to the **same site** (same registrable domain). `app.example.com` and `api.example.com` are the same site; `docpine.vercel.app` and `api.example.com` are not, and neither are two `*.vercel.app` hosts (`vercel.app` is a public suffix). Across sites, login appears to succeed and then every API call returns `401`.
+
+For that case, build the frontend in same-origin proxy mode: leave `NEXT_PUBLIC_API_BASE` and `NEXT_PUBLIC_SSE_BASE` empty and set `BACKEND_URL` to the API origin at build time. The browser then calls `/v1/...` on the frontend's own origin and Next.js rewrites it to the API, so cookies belong to the frontend site. SSE streams through the rewrite (the API sends `Cache-Control: no-transform` so it is not compressed and buffered). On the API side:
+
+- `GITHUB_CALLBACK_URL=https://<frontend>/v1/auth/callback` (and the same in the GitHub OAuth app), so the `oauth_state` cookie set during login is sent back.
+- `FRONTEND_URL=https://<frontend>`.
+- `ALLOWED_ORIGINS` is not needed for the browser in this mode.
+- The API now sees the Next.js server as the client. Set `TRUSTED_PROXIES` to its addresses if you can, so the Turnstile `remoteip` is the visitor's.
+
 ## Environment reference
 
 | Variable | Required | Used by | Notes |
 | --- | --- | --- | --- |
-| `COOKIE_SECRET` | yes | API, worker | Session token signing secret; use a long random value |
+| `COOKIE_SECRET` | yes | API | Session signing secret, at least 32 bytes (`openssl rand -hex 32`); placeholders are rejected at startup |
 | `GITHUB_CLIENT_ID` | for login | API | OAuth application client id |
 | `GITHUB_CLIENT_SECRET` | for login | API | OAuth application secret |
 | `GITHUB_CALLBACK_URL` | for login | API | Must match the GitHub application setting |
 | `GITHUB_FORCE_SECURE` | production | API | Set `true` behind HTTPS |
-| `ALLOWED_ORIGINS` | browser clients | API | Comma-separated origins; credentials are allowed |
+| `ALLOWED_ORIGINS` | browser clients | API | Comma-separated exact origins; credentials are allowed, so `*` is rejected |
+| `FRONTEND_URL` | yes with a separate frontend | API | Post-login redirect, e.g. `https://labs.example.com` |
+| `TRUSTED_PROXIES` | behind a proxy | API | Comma-separated IPs/CIDRs allowed to set `X-Forwarded-For` |
+| `BEHIND_CLOUDFLARE` | behind Cloudflare | API | `true` to use `CF-Connecting-IP`; only safe if the origin is reachable through Cloudflare alone |
+| `LAB_MAX_ACTIVE_RUNS` | no | API | Queued/running runs per user, default `1` (`409` beyond it) |
 | `DATABASE_URL` | yes | API, worker | PostgreSQL DSN |
 | `RABBITMQ_URL` | yes | API, worker | AMQP URL; compose uses `docpine:docpine` |
 | `RABBITMQ_QUEUE` | no | API, worker | Job queue, default `docpine.lab.runs` |
 | `RABBITMQ_EVENTS_EXCHANGE` | no | API, worker | Fanout exchange, default `docpine.lab.events` |
 | `LAB_RUNNER_IMAGE` | no | worker | Default `alpine:3.20`; must provide required toolchains |
-| `LAB_RUN_TIMEOUT` | no | worker | Default `10m` |
+| `LAB_RUN_TIMEOUT` | no | API, worker | Default `10m` |
 | `LAB_MEMORY` | no | worker | Bytes, default `268435456` |
-| `LAB_CPU_SHARES` | no | worker | Default `0` |
-| `TURNSTILE_SECRET` | no | API | Empty disables verification |
+| `LAB_CPUS` | no | worker | CPUs per sandbox, default `1` |
+| `LAB_PIDS_LIMIT` | no | worker | Default `256` |
+| `LAB_MAX_OUTPUT_BYTES` | no | worker | Default `1048576` |
+| `LAB_MAX_REPO_BYTES` | no | worker | Default `209715200` |
+| `TURNSTILE_SECRET` | production | API | Empty or a Cloudflare test key disables real verification (a warning is logged) |
 | `TURNSTILE_SITE_KEY` | frontend only | frontend build | Inlined into the frontend build |
-| `NEXT_PUBLIC_API_BASE` | no | frontend build | API origin, default `http://localhost:8080` |
+| `NEXT_PUBLIC_API_BASE` | no | frontend build | API origin for direct mode; empty selects same-origin proxy mode |
 | `NEXT_PUBLIC_SSE_BASE` | no | frontend build | SSE origin, default `NEXT_PUBLIC_API_BASE` |
+| `BACKEND_URL` | proxy mode | frontend build | API origin the frontend proxies `/v1` and `/healthz` to, default `http://localhost:8080` |
 | `LOG_DIR`, `LOG_LEVEL` | no | API, worker | File logging and level |
 
 Legacy sandbox variables (`RUNTIME_NAME`, `IMAGE`, `NETWORK_MODE`, `SANDBOX_MEMORY`, `SESSION_TTL`, `MAX_SESSIONS`, `RATE_LIMIT_*`, Firecracker/gVisor paths) are ignored.
@@ -130,7 +149,8 @@ For complete SSE replay after API restarts, add a durable event log and hydrate 
 
 | Symptom | Check |
 | --- | --- |
-| Login redirects but no session | `GITHUB_CALLBACK_URL`, `GITHUB_FORCE_SECURE`, and cookie domain |
+| Login redirects but no session | `GITHUB_CALLBACK_URL`, `GITHUB_FORCE_SECURE`, and whether frontend and API are the same site (see above) |
+| Login lands on `/login?error=...` | API logs for the callback; `invalid_state` usually means the callback host differs from the login host |
 | `428 turnstile token is required` | Token header/query/form and `TURNSTILE_SECRET` |
 | Runs stay `queued` | RabbitMQ credentials, job queue name, and worker logs/container status |
 | Worker cannot create containers | Docker socket mount on worker, Docker daemon availability, `git` in worker image |

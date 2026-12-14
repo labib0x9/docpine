@@ -11,7 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -19,24 +19,44 @@ import (
 
 	"github.com/labib0x9/docpine/internal/config"
 	"github.com/labib0x9/docpine/internal/model"
-	"github.com/labib0x9/docpine/internal/repository"
 )
+
+// maxUserAgentLength bounds the user agent stored with a session.
+const maxUserAgentLength = 512
 
 type AuthService interface {
 	Login(ctx context.Context) (string, string, error)
-	Callback(ctx context.Context, cookie *http.Cookie, code, state string, sessionTTL time.Duration) (string, error)
-	Logout(ctx context.Context, sessionId string) error
+	Callback(ctx context.Context, input CallbackInput) (string, error)
+	Logout(ctx context.Context, sessionToken string) error
 	Me(ctx context.Context, userID int64) (*model.User, error)
 }
 
-type authService struct {
-	cfg      *config.OAuthGithub
-	authRepo *repository.AuthRepository
-	client   *http.Client
+// CallbackInput carries what the OAuth callback received from the browser.
+type CallbackInput struct {
+	StateCookie string
+	Code        string
+	State       string
+	UserAgent   string
+	SessionTTL  time.Duration
 }
 
-func NewAuthService(cfg *config.OAuthGithub, authRepo *repository.AuthRepository) AuthService {
-	return &authService{cfg: cfg, authRepo: authRepo, client: &http.Client{Timeout: 10 * time.Second}}
+// AuthStore is the persistence the auth service needs.
+type AuthStore interface {
+	UpsertUser(ctx context.Context, user model.User) (*model.User, error)
+	GetUserByID(ctx context.Context, id int64) (*model.User, error)
+	CreateSession(ctx context.Context, session model.Session) error
+	DeleteSession(ctx context.Context, token string) error
+	DeleteExpiredSessions(ctx context.Context) (int64, error)
+}
+
+type authService struct {
+	cfg    *config.OAuthGithub
+	store  AuthStore
+	client *http.Client
+}
+
+func NewAuthService(cfg *config.OAuthGithub, store AuthStore) AuthService {
+	return &authService{cfg: cfg, store: store, client: &http.Client{Timeout: 10 * time.Second}}
 }
 
 func (a *authService) Login(ctx context.Context) (string, string, error) {
@@ -61,58 +81,69 @@ func (a *authService) Login(ctx context.Context) (string, string, error) {
 	return state, authorize.String(), nil
 }
 
-func (a *authService) Callback(ctx context.Context, cookie *http.Cookie, code, state string, sessionTTL time.Duration) (string, error) {
-	if !verifySignedValue(a.cfg.SessionSecret, state) || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(state)) != 1 {
+func (a *authService) Callback(ctx context.Context, input CallbackInput) (string, error) {
+	if !verifySignedValue(a.cfg.SessionSecret, input.State) ||
+		subtle.ConstantTimeCompare([]byte(input.StateCookie), []byte(input.State)) != 1 {
 		return "", ErrInvalidAuthState
 	}
-	token, err := a.exchangeCode(ctx, code, a.cfg.CallbackURL)
+	token, err := a.exchangeCode(ctx, input.Code, a.cfg.CallbackURL)
 	if err != nil {
-		log.Printf("github token exchange failed: %v", err)
+		slog.Warn("github token exchange failed", "error", err)
 		return "", ErrFailedToCompleteGitHubLogin
 	}
 	user, err := a.fetchUser(ctx, token)
 	if err != nil {
-		log.Printf("github user fetch failed: %v", err)
+		slog.Warn("github user fetch failed", "error", err)
 		return "", ErrFailedToLoadGitHubProfile
 	}
-	session, err := newSessionToken(a.cfg.SessionSecret, sessionTTL, user)
+	session, err := newSessionToken(a.cfg.SessionSecret, input.SessionTTL, user)
 	if err != nil {
 		return "", ErrFailedToCreateSession
 	}
 
-	if err := a.authRepo.CreateUser(ctx, model.User{
+	storedUser, err := a.store.UpsertUser(ctx, model.User{
 		GithubID:  user.ID,
 		Login:     user.Login,
 		AvatarURL: user.AvatarURL,
-	}); err != nil {
-		log.Printf("failed to persist github user: %v", err)
-		return "", ErrFailedToCreateSession
-	}
-
-	storedUser, err := a.authRepo.GetUserByGithubId(ctx, user.ID)
+	})
 	if err != nil {
-		log.Printf("failed to load persisted github user: %v", err)
+		slog.Error("failed to persist github user", "error", err)
 		return "", ErrFailedToCreateSession
 	}
 
-	if err := a.authRepo.CreateSession(ctx, model.Session{
+	if err := a.store.CreateSession(ctx, model.Session{
 		Token:     session,
 		UserID:    storedUser.ID,
-		ExpiresAt: time.Now().Add(sessionTTL),
+		UserAgent: truncate(input.UserAgent, maxUserAgentLength),
+		ExpiresAt: time.Now().Add(input.SessionTTL),
 	}); err != nil {
-		log.Printf("failed to persist session: %v", err)
+		slog.Error("failed to persist session", "error", err)
 		return "", ErrFailedToCreateSession
+	}
+
+	// Housekeeping: logins are infrequent, so piggyback expired-session cleanup here.
+	if removed, err := a.store.DeleteExpiredSessions(ctx); err != nil {
+		slog.Warn("expired session cleanup failed", "error", err)
+	} else if removed > 0 {
+		slog.Debug("expired sessions removed", "count", removed)
 	}
 
 	return session, nil
 }
 
-func (a *authService) Logout(ctx context.Context, sessionId string) error {
-	return a.authRepo.DeleteSession(ctx, sessionId)
+func (a *authService) Logout(ctx context.Context, sessionToken string) error {
+	return a.store.DeleteSession(ctx, sessionToken)
 }
 
 func (a *authService) Me(ctx context.Context, userID int64) (*model.User, error) {
-	return a.authRepo.GetUserByID(ctx, userID)
+	return a.store.GetUserByID(ctx, userID)
+}
+
+func truncate(value string, limit int) string {
+	if len(value) <= limit {
+		return value
+	}
+	return value[:limit]
 }
 
 func signValue(secret []byte, value []byte) string {
@@ -202,7 +233,17 @@ func (a *authService) fetchUser(ctx context.Context, token string) (model.Github
 }
 
 func newSessionToken(secret []byte, sessionTTL time.Duration, user model.GithubUser) (string, error) {
-	claims := model.SessionClaims{GithubUser: user, ExpiresAt: time.Now().Add(sessionTTL).Unix()}
+	// A random nonce makes every login produce a distinct token (and session
+	// row), even for two logins within the same second.
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	claims := model.SessionClaims{
+		GithubUser: user,
+		ExpiresAt:  time.Now().Add(sessionTTL).Unix(),
+		Nonce:      base64.RawURLEncoding.EncodeToString(nonce),
+	}
 	payload, err := json.Marshal(claims)
 	if err != nil {
 		return "", err

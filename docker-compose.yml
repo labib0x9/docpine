@@ -59,9 +59,14 @@ services:
       PORT: 8080
       VERSION: ${VERSION:-1.0.0}
       SERVICE_NAME: docpine
-      COOKIE_SECRET: ${COOKIE_SECRET:-docpine-dev-secret}
+      COOKIE_SECRET: ${COOKIE_SECRET:?COOKIE_SECRET must be set (openssl rand -hex 32)}
       TURNSTILE_SECRET: ${TURNSTILE_SECRET:-1x0000000000000000000000000000000AA}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      BEHIND_CLOUDFLARE: ${BEHIND_CLOUDFLARE:-false}
+      LAB_MAX_ACTIVE_RUNS: ${LAB_MAX_ACTIVE_RUNS:-1}
+      LAB_RUN_TIMEOUT: ${LAB_RUN_TIMEOUT:-10m}
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/docpine?sslmode=disable
       RABBITMQ_URL: amqp://${RABBITMQ_USER:-docpine}:${RABBITMQ_PASSWORD:-docpine}@rabbitmq:5672/
       RABBITMQ_QUEUE: ${RABBITMQ_QUEUE:-docpine.lab.runs}
@@ -99,7 +104,6 @@ services:
     environment:
       VERSION: ${VERSION:-1.0.0}
       SERVICE_NAME: docpine-worker
-      COOKIE_SECRET: ${COOKIE_SECRET:-docpine-dev-secret}
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/docpine?sslmode=disable
       RABBITMQ_URL: amqp://${RABBITMQ_USER:-docpine}:${RABBITMQ_PASSWORD:-docpine}@rabbitmq:5672/
       RABBITMQ_QUEUE: ${RABBITMQ_QUEUE:-docpine.lab.runs}
@@ -107,7 +111,10 @@ services:
       LAB_RUNNER_IMAGE: ${LAB_RUNNER_IMAGE:-alpine:3.20}
       LAB_RUN_TIMEOUT: ${LAB_RUN_TIMEOUT:-10m}
       LAB_MEMORY: ${LAB_MEMORY:-268435456}
-      LAB_CPU_SHARES: ${LAB_CPU_SHARES:-0}
+      LAB_CPUS: ${LAB_CPUS:-1}
+      LAB_PIDS_LIMIT: ${LAB_PIDS_LIMIT:-256}
+      LAB_MAX_OUTPUT_BYTES: ${LAB_MAX_OUTPUT_BYTES:-1048576}
+      LAB_MAX_REPO_BYTES: ${LAB_MAX_REPO_BYTES:-209715200}
       LOG_DIR: /app/logs
       LOG_LEVEL: ${LOG_LEVEL:-info}
     volumes:
@@ -128,6 +135,8 @@ services:
         NEXT_PUBLIC_API_BASE: ${NEXT_PUBLIC_API_BASE:-http://localhost:8080}
         NEXT_PUBLIC_SSE_BASE: ${NEXT_PUBLIC_SSE_BASE:-http://localhost:8080}
         NEXT_PUBLIC_TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-1x00000000000000000000AA}
+        # Used only when NEXT_PUBLIC_API_BASE is empty (same-origin proxy mode).
+        BACKEND_URL: ${BACKEND_URL:-http://docpine-backend:8080}
     container_name: docpine-frontend
     ports:
       - "3000:3000"

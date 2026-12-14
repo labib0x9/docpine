@@ -155,3 +155,34 @@ func assertClosed(t *testing.T, events <-chan Event) {
 		t.Fatal("timed out waiting for channel close")
 	}
 }
+
+func TestHubEvictsIdleUnfinishedStreamsWhenFull(t *testing.T) {
+	hub := NewHubWithOptions(4, 2)
+	hub.Publish(1, Event{Type: "output", Data: "a"}) // unfinished, idle
+	hub.Publish(2, Event{Type: "output", Data: "b"}) // unfinished, idle
+	events, unsubscribe := hub.Subscribe(2)          // now watched
+	defer unsubscribe()
+	_ = events
+	hub.Publish(3, Event{Type: "output", Data: "c"})
+
+	if hub.History(1) != nil {
+		t.Fatal("idle unfinished stream 1 should have been evicted")
+	}
+	if hub.History(2) == nil || hub.History(3) == nil {
+		t.Fatal("watched stream and newest stream must be kept")
+	}
+}
+
+func TestHubPrefersEvictingFinishedStreams(t *testing.T) {
+	hub := NewHubWithOptions(4, 2)
+	hub.Publish(1, Event{Type: "output", Data: "a"})
+	hub.Finish(2, Event{Type: "result", Data: "done"})
+	hub.Publish(3, Event{Type: "output", Data: "c"})
+
+	if hub.History(2) != nil {
+		t.Fatal("finished stream should be evicted before unfinished ones")
+	}
+	if hub.History(1) == nil {
+		t.Fatal("unfinished stream 1 should survive while a finished one could go")
+	}
+}

@@ -15,10 +15,9 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/labib0x9/docpine/internal/abuse"
 	"github.com/labib0x9/docpine/internal/config"
-	"github.com/labib0x9/docpine/internal/handler"
-	"github.com/labib0x9/docpine/internal/middleware"
 	"github.com/labib0x9/docpine/internal/queue"
 	"github.com/labib0x9/docpine/internal/repository"
+	"github.com/labib0x9/docpine/internal/server"
 	"github.com/labib0x9/docpine/internal/service"
 	"github.com/labib0x9/docpine/internal/sse"
 	"github.com/labib0x9/docpine/pkg/logger"
@@ -26,7 +25,17 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "docpine: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	cfg := config.GetConfig()
+	if err := cfg.ValidateAPI(); err != nil {
+		return err
+	}
 
 	logCloser, err := logger.Setup(cfg.Logger)
 	if err != nil {
@@ -35,85 +44,56 @@ func main() {
 	if logCloser != nil {
 		defer logCloser.Close()
 	}
+	if config.IsTurnstileTestSecret(cfg.Abuse.TurnstileSecret) {
+		slog.Warn("Turnstile is disabled or using a Cloudflare test key; login and run creation are not bot-protected")
+	}
 
 	db, err := sqlx.Connect("postgres", cfg.Database.DSN)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to connect to postgres: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("connect to postgres: %w", err)
 	}
 	defer db.Close()
 
 	queueClient, err := queue.New(cfg.RabbitMQ.URL, cfg.RabbitMQ.Queue, cfg.RabbitMQ.EventsExchange)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to connect to rabbitmq: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("connect to rabbitmq: %w", err)
 	}
 	defer queueClient.Close()
 
-	authRepo := repository.NewAuthRepository(*db)
-	labRepo := repository.NewLabRepository(*db)
+	authRepo := repository.NewAuthRepository(db)
+	labRepo := repository.NewLabRepository(db)
 	hub := sse.NewHub()
-	authService := service.NewAuthService(cfg.OAuthGithub, authRepo)
-	labService := service.NewLabService(labRepo, queueClient)
-	turnstileValidator := abuse.NewTurnstileValidator(cfg.Abuse.TurnstileSecret)
 
-	authHandler := handler.NewAuthHandler(authService, cfg.OAuthGithub.ForceSecure)
-	labHandler := handler.NewLabHandler(labService, hub)
+	gin.SetMode(gin.ReleaseMode)
+	engine, err := server.NewRouter(server.Deps{
+		AuthService: service.NewAuthService(cfg.OAuthGithub, authRepo),
+		LabService: service.NewLabService(labRepo, queueClient, service.LabOptions{
+			MaxActiveRuns: cfg.Abuse.MaxActiveRuns,
+			// Runs older than this no longer count as active, so a crashed
+			// worker cannot lock a user out indefinitely.
+			StaleAfter: 2*cfg.Lab.Timeout + 5*time.Minute,
+		}),
+		Sessions:         authRepo,
+		Hub:              hub,
+		Turnstile:        abuse.NewTurnstileValidator(cfg.Abuse.TurnstileSecret),
+		SessionSecret:    cfg.OAuthGithub.SessionSecret,
+		SecureCookies:    cfg.OAuthGithub.ForceSecure,
+		FrontendURL:      cfg.OAuthGithub.FrontendURL,
+		AllowedOrigins:   cfg.AllowedOrigins,
+		TrustedProxies:   cfg.TrustedProxies,
+		BehindCloudflare: cfg.BehindCloudflare,
+	})
+	if err != nil {
+		return fmt.Errorf("build router: %w", err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	errorsCh := make(chan error, 2)
 	go func() {
-		errorsCh <- queueClient.ConsumeEvents(ctx, func(_ context.Context, event queue.LabEvent) error {
-			sseEvent := sse.Event{Type: event.Type, Data: event.Data}
-			if event.Type == "result" || event.Type == "error" {
-				hub.Finish(event.RunID, sseEvent)
-				return nil
-			}
-			hub.Publish(event.RunID, sseEvent)
-			return nil
-		})
+		errorsCh <- queueClient.ConsumeEvents(ctx, server.EventBridge(hub))
 	}()
-
-	gin.SetMode(gin.ReleaseMode)
-	engine := gin.New()
-	engine.Use(
-		gin.Recovery(),
-		middleware.RequestID(),
-		middleware.Logger(),
-		middleware.Cors(cfg.AllowedOrigins),
-	)
-
-	engine.GET("/healthz", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
-	})
-
-	v1 := engine.Group("/v1")
-	{
-		auth := v1.Group("/auth")
-		{
-			auth.POST("/login", middleware.Turnstile(turnstileValidator), authHandler.Login)
-			auth.GET("/login", authHandler.Login)
-			auth.GET("/callback", authHandler.Callback)
-			auth.POST("/callback", authHandler.Callback)
-			auth.POST("/logout", authHandler.Logout)
-		}
-
-		protected := v1.Group("")
-		protected.Use(handler.RequireAuth(cfg.OAuthGithub.SessionSecret, authRepo))
-		{
-			protected.GET("/me", authHandler.Me)
-			protected.GET("/labs", labHandler.ListLabs)
-			protected.PUT("/me/repo", labHandler.SetRepo)
-			protected.GET("/me/repo", labHandler.GetRepo)
-			protected.POST("/labs/:id/runs", middleware.Turnstile(turnstileValidator), labHandler.CreateRun)
-			protected.GET("/labs/:id/runs", labHandler.ListRuns)
-			protected.GET("/labs/:id/runs/:runID", labHandler.GetRun)
-			protected.GET("/labs/:id/runs/:runID/result", labHandler.GetResult)
-			protected.GET("/labs/:id/runs/:runID/events", labHandler.Events)
-		}
-	}
 
 	srv := http.Server{
 		Addr:              fmt.Sprintf("%s:%d", cfg.Addr, cfg.Port),
@@ -130,11 +110,13 @@ func main() {
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGTERM, syscall.SIGINT)
+	var runErr error
 	select {
 	case <-quit:
 	case err := <-errorsCh:
-		if !errors.Is(err, context.Canceled) {
+		if err != nil && !errors.Is(err, context.Canceled) {
 			slog.Error("service stopped", "error", err)
+			runErr = err
 		}
 	}
 
@@ -146,4 +128,5 @@ func main() {
 		slog.Error("server shutdown", "error", err)
 	}
 	slog.Info("Docpine shutdown complete")
+	return runErr
 }

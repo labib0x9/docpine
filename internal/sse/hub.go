@@ -163,22 +163,36 @@ func (h *Hub) streamLocked(runID int64) *runStream {
 	stream := &runStream{subs: make(map[chan Event]struct{})}
 	h.runs[runID] = stream
 	h.order = append(h.order, runID)
+	h.evictLocked(runID)
+	return stream
+}
+
+// evictLocked trims the hub back to maxRuns. Finished streams nobody is
+// watching go first (oldest first), then idle unfinished streams, whose
+// subscribers can recover state from the database. Streams with live
+// subscribers and the stream being created (keep) are never evicted.
+func (h *Hub) evictLocked(keep int64) {
 	for len(h.order) > h.maxRuns {
-		evicted := false
-		for index, id := range h.order {
-			candidate := h.runs[id]
-			if candidate != nil && candidate.finished && len(candidate.subs) == 0 {
-				delete(h.runs, id)
-				h.order = append(h.order[:index], h.order[index+1:]...)
-				evicted = true
-				break
-			}
-		}
-		if !evicted {
-			break
+		if !h.evictOneLocked(keep, true) && !h.evictOneLocked(keep, false) {
+			return
 		}
 	}
-	return stream
+}
+
+func (h *Hub) evictOneLocked(keep int64, finishedOnly bool) bool {
+	for index, id := range h.order {
+		candidate := h.runs[id]
+		if id == keep || candidate == nil || len(candidate.subs) > 0 {
+			continue
+		}
+		if finishedOnly && !candidate.finished {
+			continue
+		}
+		delete(h.runs, id)
+		h.order = append(h.order[:index], h.order[index+1:]...)
+		return true
+	}
+	return false
 }
 
 func (h *Hub) appendLocked(stream *runStream, event Event) {

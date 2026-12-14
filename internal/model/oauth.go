@@ -9,5 +9,6 @@ type GithubUser struct {
 
 type SessionClaims struct {
 	GithubUser
-	ExpiresAt int64 `json:"exp"`
+	ExpiresAt int64  `json:"exp"`
+	Nonce     string `json:"nonce,omitempty"`
 }

@@ -2,10 +2,13 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -17,105 +20,215 @@ import (
 	"github.com/labib0x9/docpine/internal/utils"
 )
 
-type Runner interface {
-	Run(ctx context.Context, opts runner.Options, onOutput func(string)) (int, error)
+const (
+	StatusRunning = "running"
+	StatusPassed  = "passed"
+	StatusFailed  = "failed"
+
+	defaultTimeout        = 10 * time.Minute
+	defaultMaxOutputBytes = 1 << 20
+	defaultMaxRepoBytes   = 200 << 20
+	truncatedNotice       = "\n[output truncated: limit reached]\n"
+)
+
+// Sandbox runs commands for one lab run.
+type Sandbox interface {
+	Exec(ctx context.Context, command string, onOutput func(string)) (int, error)
+	Close() error
 }
+
+// Runner starts sandboxes.
+type Runner interface {
+	Start(ctx context.Context, opts runner.Options) (Sandbox, error)
+}
+
+// DockerRunner adapts *runner.Runner to the Runner interface.
+type DockerRunner struct{ *runner.Runner }
+
+func (d DockerRunner) Start(ctx context.Context, opts runner.Options) (Sandbox, error) {
+	sandbox, err := d.Runner.Start(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return sandbox, nil
+}
+
+// Cloner fetches repoURL into dest.
+type Cloner func(ctx context.Context, repoURL, dest string) error
 
 type EventPublisher interface {
 	PublishEvent(ctx context.Context, event queue.LabEvent) error
 }
 
+// Store is the persistence the worker needs.
+type Store interface {
+	GetRun(ctx context.Context, id int64) (*model.LabRun, error)
+	GetLab(ctx context.Context, id int64) (*model.Lab, error)
+	UpdateRunStatus(ctx context.Context, id int64, status string) error
+	SaveResult(ctx context.Context, result model.LabResult) error
+}
+
 type Worker struct {
-	repo      *repository.LabRepository
-	events    EventPublisher
-	runner    Runner
-	image     string
-	timeout   time.Duration
-	memory    int64
-	cpuShares int64
+	repo           Store
+	events         EventPublisher
+	runner         Runner
+	clone          Cloner
+	image          string
+	timeout        time.Duration
+	memory         int64
+	nanoCPUs       int64
+	pidsLimit      int64
+	maxOutputBytes int
+	maxRepoBytes   int64
 }
 
-func New(repo *repository.LabRepository, events EventPublisher, testRunner Runner, cfg *config.Lab) *Worker {
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = 10 * time.Minute
+// Option customises a Worker.
+type Option func(*Worker)
+
+// WithCloner replaces git clone (used by tests).
+func WithCloner(clone Cloner) Option { return func(w *Worker) { w.clone = clone } }
+
+func New(repo Store, events EventPublisher, sandboxRunner Runner, cfg *config.Lab, opts ...Option) *Worker {
+	w := &Worker{
+		repo:           repo,
+		events:         events,
+		runner:         sandboxRunner,
+		clone:          GitClone,
+		image:          cfg.Image,
+		timeout:        cfg.Timeout,
+		memory:         cfg.MemoryLimit,
+		nanoCPUs:       int64(cfg.CPUs * 1e9),
+		pidsLimit:      cfg.PidsLimit,
+		maxOutputBytes: cfg.MaxOutputBytes,
+		maxRepoBytes:   cfg.MaxRepoBytes,
 	}
-	return &Worker{
-		repo:      repo,
-		events:    events,
-		runner:    testRunner,
-		image:     cfg.Image,
-		timeout:   timeout,
-		memory:    cfg.MemoryLimit,
-		cpuShares: cfg.CPUShares,
+	if w.timeout <= 0 {
+		w.timeout = defaultTimeout
 	}
+	if w.maxOutputBytes <= 0 {
+		w.maxOutputBytes = defaultMaxOutputBytes
+	}
+	if w.maxRepoBytes <= 0 {
+		w.maxRepoBytes = defaultMaxRepoBytes
+	}
+	for _, opt := range opts {
+		opt(w)
+	}
+	return w
 }
 
+// Process executes one run. Its return value drives the queue's ack policy:
+//   - nil: done (including runs that failed, or that no longer exist).
+//   - ctx.Err(): the worker is shutting down; the job is requeued and the
+//     run, still "running", is picked up again.
+//   - other errors: transient infrastructure failures worth one retry.
 func (w *Worker) Process(ctx context.Context, runID int64) error {
 	run, err := w.repo.GetRun(ctx, runID)
+	if errors.Is(err, repository.ErrNotFound) {
+		slog.Warn("dropping job for unknown run", "run_id", runID)
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if run.Status == "passed" || run.Status == "failed" {
+	if run.Status == StatusPassed || run.Status == StatusFailed {
 		return nil
 	}
 	lab, err := w.repo.GetLab(ctx, run.LabID)
+	if errors.Is(err, repository.ErrNotFound) {
+		return w.complete(ctx, run, StatusFailed, "lab no longer exists\n")
+	}
 	if err != nil {
 		return err
 	}
-	if err := w.repo.UpdateRunStatus(ctx, run.ID, "running"); err != nil {
+	if err := w.repo.UpdateRunStatus(ctx, run.ID, StatusRunning); err != nil {
 		return err
 	}
-	w.emit(ctx, run.ID, "status", "running")
+	w.emit(ctx, run.ID, "status", StatusRunning)
 
+	output := newCappedOutput(w.maxOutputBytes, func(chunk string) { w.emit(ctx, run.ID, "output", chunk) })
+	status := w.execute(ctx, run, lab, output)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return w.complete(ctx, run, status, output.String())
+}
+
+// execute clones and runs every test, writing progress to output, and
+// returns the final status. Infrastructure problems are reported in the
+// output and fail the run rather than being retried.
+func (w *Worker) execute(ctx context.Context, run *model.LabRun, lab *model.Lab, output *cappedOutput) string {
 	runCtx, cancel := context.WithTimeout(ctx, w.timeout)
 	defer cancel()
 
 	dir, err := os.MkdirTemp("", "docpine-lab-*")
 	if err != nil {
-		return err
+		output.Write(fmt.Sprintf("could not prepare workspace: %v\n", err))
+		return StatusFailed
 	}
 	defer os.RemoveAll(dir)
 
-	if err := cloneRepo(runCtx, run.GithubRepo, dir); err != nil {
-		return w.complete(ctx, run, "failed", fmt.Sprintf("clone failed: %v\n", err))
+	repoURL, ok := utils.NormalizeGithubRepo(run.GithubRepo)
+	if !ok {
+		output.Write(fmt.Sprintf("invalid github repo %q\n", run.GithubRepo))
+		return StatusFailed
+	}
+	if err := w.clone(runCtx, repoURL, dir); err != nil {
+		output.Write(fmt.Sprintf("clone failed: %v\n", w.describe(runCtx, err)))
+		return StatusFailed
+	}
+	size, err := dirSize(dir, w.maxRepoBytes)
+	if err != nil {
+		output.Write(fmt.Sprintf("could not inspect repository: %v\n", err))
+		return StatusFailed
+	}
+	if size > w.maxRepoBytes {
+		output.Write(fmt.Sprintf("repository is larger than the %d MiB limit\n", w.maxRepoBytes>>20))
+		return StatusFailed
 	}
 
-	var output strings.Builder
-	status := "passed"
+	sandbox, err := w.runner.Start(runCtx, runner.Options{
+		Image:       w.image,
+		CopyDir:     dir,
+		Memory:      w.memory,
+		NanoCPUs:    w.nanoCPUs,
+		PidsLimit:   w.pidsLimit,
+		NetworkMode: "none",
+	})
+	if err != nil {
+		output.Write(fmt.Sprintf("could not start sandbox: %v\n", w.describe(runCtx, err)))
+		return StatusFailed
+	}
+	defer func() {
+		if err := sandbox.Close(); err != nil {
+			slog.Warn("sandbox cleanup failed", "run_id", run.ID, "error", err)
+		}
+	}()
+
 	for index, test := range lab.Tests {
 		if strings.TrimSpace(test) == "" {
 			continue
 		}
-		message := fmt.Sprintf("> test %d: %s\n", index+1, test)
-		output.WriteString(message)
-		w.emit(ctx, run.ID, "output", message)
-
-		code, err := w.runner.Run(runCtx, runner.Options{
-			Image:       w.image,
-			Command:     []string{"/bin/sh", "-c", test},
-			WorkDir:     runner.WorkspaceDir,
-			CopyDir:     dir,
-			Memory:      w.memory,
-			CPUShares:   w.cpuShares,
-			NetworkMode: "none",
-		}, func(chunk string) {
-			output.WriteString(chunk)
-			w.emit(ctx, run.ID, "output", chunk)
-		})
+		output.Write(fmt.Sprintf("> test %d: %s\n", index+1, test))
+		code, err := sandbox.Exec(runCtx, test, output.Write)
 		if err != nil {
-			return w.complete(ctx, run, "failed", fmt.Sprintf("test %d failed to run: %v\n", index+1, err))
+			output.Write(fmt.Sprintf("test %d failed to run: %v\n", index+1, w.describe(runCtx, err)))
+			return StatusFailed
 		}
 		if code != 0 {
-			message = fmt.Sprintf("test %d exited with code %d\n", index+1, code)
-			output.WriteString(message)
-			w.emit(ctx, run.ID, "output", message)
-			status = "failed"
-			break
+			output.Write(fmt.Sprintf("test %d exited with code %d\n", index+1, code))
+			return StatusFailed
 		}
 	}
+	return StatusPassed
+}
 
-	return w.complete(ctx, run, status, output.String())
+// describe turns a deadline into a readable message.
+func (w *Worker) describe(ctx context.Context, err error) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("timed out after %s", w.timeout)
+	}
+	return err
 }
 
 func (w *Worker) complete(ctx context.Context, run *model.LabRun, status, output string) error {
@@ -124,7 +237,7 @@ func (w *Worker) complete(ctx context.Context, run *model.LabRun, status, output
 		UserID:     run.UserID,
 		GithubRepo: run.GithubRepo,
 		LabID:      run.LabID,
-		Results:    output,
+		Results:    sanitizeText(output),
 	}
 	if err := w.repo.SaveResult(ctx, result); err != nil {
 		return err
@@ -133,8 +246,8 @@ func (w *Worker) complete(ctx context.Context, run *model.LabRun, status, output
 		return err
 	}
 	eventType := "result"
-	if status == "failed" {
-		eventType = "error"
+	if status == StatusFailed {
+		eventType = "failed"
 	}
 	w.emit(ctx, run.ID, eventType, output)
 	return nil
@@ -149,15 +262,81 @@ func (w *Worker) emit(ctx context.Context, runID int64, eventType, data string) 
 	}
 }
 
-func cloneRepo(ctx context.Context, rawRepo, dest string) error {
-	repoURL, ok := utils.NormalizeGithubRepo(rawRepo)
-	if !ok {
-		return fmt.Errorf("invalid github repo %q", rawRepo)
-	}
-	cmd := exec.CommandContext(ctx, "git", "clone", "--depth", "1", repoURL, dest)
+// sanitizeText makes output storable in a Postgres TEXT column, which
+// rejects NUL bytes and invalid UTF-8 (e.g. binary test output or a
+// multi-byte character cut by the output limit).
+func sanitizeText(value string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(value, "\uFFFD"), "\x00", "\uFFFD")
+}
+
+// GitClone performs a shallow, non-interactive clone.
+func GitClone(ctx context.Context, repoURL, dest string) error {
+	cmd := exec.CommandContext(ctx, "git", "clone", "--depth", "1", "--single-branch", "--no-tags", "--", repoURL, dest)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_LFS_SKIP_SMUDGE=1")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s: %w", strings.TrimSpace(string(output)), err)
 	}
 	return nil
 }
+
+// dirSize sums regular file sizes under root, excluding .git, and stops
+// early once limit is exceeded.
+func dirSize(root string, limit int64) (int64, error) {
+	var total int64
+	errLimit := errors.New("limit")
+	err := filepath.WalkDir(root, func(_ string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() && entry.Name() == ".git" {
+			return filepath.SkipDir
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		total += info.Size()
+		if total > limit {
+			return errLimit
+		}
+		return nil
+	})
+	if errors.Is(err, errLimit) {
+		return total, nil
+	}
+	return total, err
+}
+
+// cappedOutput accumulates output up to a byte limit and forwards accepted
+// chunks to onChunk. Once the limit is hit it records a single notice and
+// drops everything after it.
+type cappedOutput struct {
+	limit     int
+	builder   strings.Builder
+	truncated bool
+	onChunk   func(string)
+}
+
+func newCappedOutput(limit int, onChunk func(string)) *cappedOutput {
+	return &cappedOutput{limit: limit, onChunk: onChunk}
+}
+
+func (o *cappedOutput) Write(chunk string) {
+	if o.truncated || chunk == "" {
+		return
+	}
+	if remaining := o.limit - o.builder.Len(); len(chunk) > remaining {
+		chunk = chunk[:max(remaining, 0)] + truncatedNotice
+		o.truncated = true
+	}
+	o.builder.WriteString(chunk)
+	if o.onChunk != nil {
+		o.onChunk(chunk)
+	}
+}
+
+func (o *cappedOutput) String() string { return o.builder.String() }
