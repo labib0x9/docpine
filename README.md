@@ -104,6 +104,22 @@ All `/v1` endpoints except auth use the `session` cookie. `POST /v1/auth/login` 
 
 `LAB_*` settings are used by the worker only. `RUNTIME_NAME`, `SESSION_TTL`, `RATE_LIMIT_*`, and Firecracker/gVisor settings from the previous sandbox design are no longer used.
 
+## GitHub Oauth App
+
+Create a github oauth app and config these two `.env` variables.
+
+```
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=
+```
+
+Also, exactly set these in the app.
+
+```
+Redirect URI = http://localhost:8080/v1/auth/callback
+Homepage URL = https://docpine-frontend.vercel.app
+```
+
 ## Worker behavior
 
 - The worker is a separate binary (`cmd/worker`) and consumes jobs with prefetch 1.

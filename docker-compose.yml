@@ -120,22 +120,6 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
-  docpine-frontend:
-    build:
-      context: ../docpine-console
-      dockerfile: Dockerfile
-      args:
-        NEXT_PUBLIC_API_BASE: ${NEXT_PUBLIC_API_BASE:-http://localhost:8080}
-        NEXT_PUBLIC_SSE_BASE: ${NEXT_PUBLIC_SSE_BASE:-http://localhost:8080}
-        NEXT_PUBLIC_TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-1x00000000000000000000AA}
-    container_name: docpine-frontend
-    ports:
-      - "3000:3000"
-    depends_on:
-      docpine-backend:
-        condition: service_healthy
-    restart: unless-stopped
-
 volumes:
   docpine-logs:
   docpine-db:
