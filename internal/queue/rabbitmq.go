@@ -164,7 +164,7 @@ func (c *Client) ConsumeEvents(ctx context.Context, handle EventHandler) error {
 	if err != nil {
 		return err
 	}
-	if err := c.eventsCh.QueueBind(queue.Name, c.eventsExchange, "", false, nil); err != nil {
+	if err := c.eventsCh.QueueBind(queue.Name, "", c.eventsExchange, false, nil); err != nil {
 		return err
 	}
 	deliveries, err := c.eventsCh.Consume(queue.Name, "", true, false, false, false, nil)
