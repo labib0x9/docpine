@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"strings"
@@ -11,8 +12,21 @@ import (
 	"github.com/spf13/viper"
 )
 
+// MinCookieSecretLength is the minimum accepted length of COOKIE_SECRET.
+const MinCookieSecretLength = 32
+
+// insecureCookieSecrets are well-known values that must never sign sessions.
+var insecureCookieSecrets = map[string]struct{}{
+	"docpine-dev-secret": {},
+	"change-me":          {},
+	"changeme":           {},
+	"secret":             {},
+}
+
 type Abuse struct {
 	TurnstileSecret string
+	// MaxActiveRuns is the number of queued or running runs one user may have at once.
+	MaxActiveRuns int
 }
 
 type Logger struct {
@@ -35,6 +49,8 @@ type OAuthGithub struct {
 	SessionSecret      []byte
 	ForceSecure        bool
 	GithubAuthorizeURL string
+	// FrontendURL is where the browser is sent after a successful login.
+	FrontendURL string
 }
 
 type Database struct {
@@ -48,24 +64,29 @@ type RabbitMQ struct {
 }
 
 type Lab struct {
-	Image       string
-	Timeout     time.Duration
-	MemoryLimit int64
-	CPUShares   int64
+	Image          string
+	Timeout        time.Duration
+	MemoryLimit    int64
+	CPUs           float64
+	PidsLimit      int64
+	MaxOutputBytes int
+	MaxRepoBytes   int64
 }
 
 type Config struct {
-	Version        string
-	Addr           string
-	Port           int
-	Service        string
-	Abuse          *Abuse
-	Logger         *Logger
-	Database       *Database
-	RabbitMQ       *RabbitMQ
-	Lab            *Lab
-	OAuthGithub    *OAuthGithub
-	AllowedOrigins []string
+	Version          string
+	Addr             string
+	Port             int
+	Service          string
+	Abuse            *Abuse
+	Logger           *Logger
+	Database         *Database
+	RabbitMQ         *RabbitMQ
+	Lab              *Lab
+	OAuthGithub      *OAuthGithub
+	AllowedOrigins   []string
+	TrustedProxies   []string
+	BehindCloudflare bool
 }
 
 var (
@@ -107,10 +128,16 @@ func loadConfig() {
 	viper.SetDefault("LAB_RUNNER_IMAGE", "alpine:3.20")
 	viper.SetDefault("LAB_RUN_TIMEOUT", "10m")
 	viper.SetDefault("LAB_MEMORY", int64(256*1024*1024))
-	viper.SetDefault("LAB_CPU_SHARES", int64(0))
+	viper.SetDefault("LAB_CPUS", 1.0)
+	viper.SetDefault("LAB_PIDS_LIMIT", int64(256))
+	viper.SetDefault("LAB_MAX_OUTPUT_BYTES", 1<<20)
+	viper.SetDefault("LAB_MAX_REPO_BYTES", int64(200<<20))
+	viper.SetDefault("LAB_MAX_ACTIVE_RUNS", 1)
 	viper.SetDefault("GITHUB_AUTHORIZE_URL", "https://github.com/login/oauth/authorize")
 	viper.SetDefault("GITHUB_TOKEN_URL", "https://github.com/login/oauth/access_token")
 	viper.SetDefault("GITHUB_USER_URL", "https://api.github.com/user")
+	viper.SetDefault("FRONTEND_URL", "/")
+	viper.SetDefault("BEHIND_CLOUDFLARE", false)
 
 	required := func(key string) string {
 		val := viper.GetString(key)
@@ -120,17 +147,6 @@ func loadConfig() {
 		return val
 	}
 
-	cookieSecret := []byte(required("COOKIE_SECRET"))
-
-	origins := viper.GetString("ALLOWED_ORIGINS")
-	allowedOrigins := make([]string, 0, 10)
-
-	for _, origin := range strings.Split(origins, ",") {
-		if trimmed := strings.TrimSpace(origin); trimmed != "" {
-			allowedOrigins = append(allowedOrigins, trimmed)
-		}
-	}
-
 	configuration = &Config{
 		Version: required("VERSION"),
 		Addr:    viper.GetString("ADDR"),
@@ -138,6 +154,7 @@ func loadConfig() {
 		Service: required("SERVICE_NAME"),
 		Abuse: &Abuse{
 			TurnstileSecret: viper.GetString("TURNSTILE_SECRET"),
+			MaxActiveRuns:   viper.GetInt("LAB_MAX_ACTIVE_RUNS"),
 		},
 		Logger: &Logger{
 			Directory:  viper.GetString("LOG_DIR"),
@@ -158,10 +175,13 @@ func loadConfig() {
 			EventsExchange: viper.GetString("RABBITMQ_EVENTS_EXCHANGE"),
 		},
 		Lab: &Lab{
-			Image:       viper.GetString("LAB_RUNNER_IMAGE"),
-			Timeout:     viper.GetDuration("LAB_RUN_TIMEOUT"),
-			MemoryLimit: viper.GetInt64("LAB_MEMORY"),
-			CPUShares:   viper.GetInt64("LAB_CPU_SHARES"),
+			Image:          viper.GetString("LAB_RUNNER_IMAGE"),
+			Timeout:        viper.GetDuration("LAB_RUN_TIMEOUT"),
+			MemoryLimit:    viper.GetInt64("LAB_MEMORY"),
+			CPUs:           viper.GetFloat64("LAB_CPUS"),
+			PidsLimit:      viper.GetInt64("LAB_PIDS_LIMIT"),
+			MaxOutputBytes: viper.GetInt("LAB_MAX_OUTPUT_BYTES"),
+			MaxRepoBytes:   viper.GetInt64("LAB_MAX_REPO_BYTES"),
 		},
 		OAuthGithub: &OAuthGithub{
 			ClientID:           viper.GetString("GITHUB_CLIENT_ID"),
@@ -169,12 +189,67 @@ func loadConfig() {
 			CallbackURL:        viper.GetString("GITHUB_CALLBACK_URL"),
 			TokenURL:           viper.GetString("GITHUB_TOKEN_URL"),
 			UserURL:            viper.GetString("GITHUB_USER_URL"),
-			SessionSecret:      cookieSecret,
+			SessionSecret:      []byte(viper.GetString("COOKIE_SECRET")),
 			ForceSecure:        viper.GetBool("GITHUB_FORCE_SECURE"),
 			GithubAuthorizeURL: viper.GetString("GITHUB_AUTHORIZE_URL"),
+			FrontendURL:        viper.GetString("FRONTEND_URL"),
 		},
-		AllowedOrigins: allowedOrigins,
+		AllowedOrigins:   splitList(viper.GetString("ALLOWED_ORIGINS")),
+		TrustedProxies:   splitList(viper.GetString("TRUSTED_PROXIES")),
+		BehindCloudflare: viper.GetBool("BEHIND_CLOUDFLARE"),
 	}
+}
+
+func splitList(raw string) []string {
+	values := make([]string, 0)
+	for _, value := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			values = append(values, trimmed)
+		}
+	}
+	return values
+}
+
+// ValidateAPI checks settings that only the HTTP API depends on.
+func (c *Config) ValidateAPI() error {
+	if err := ValidateCookieSecret(c.OAuthGithub.SessionSecret); err != nil {
+		return err
+	}
+	for _, origin := range c.AllowedOrigins {
+		if origin == "*" {
+			return errors.New("ALLOWED_ORIGINS must list exact origins: '*' cannot be combined with credentialed requests")
+		}
+	}
+	return nil
+}
+
+// ValidateCookieSecret rejects missing, short or well-known session secrets.
+func ValidateCookieSecret(secret []byte) error {
+	if len(secret) == 0 {
+		return errors.New("COOKIE_SECRET is required")
+	}
+	if _, insecure := insecureCookieSecrets[string(secret)]; insecure {
+		return errors.New("COOKIE_SECRET is a well-known placeholder; generate one with `openssl rand -hex 32`")
+	}
+	if len(secret) < MinCookieSecretLength {
+		return fmt.Errorf("COOKIE_SECRET must be at least %d bytes", MinCookieSecretLength)
+	}
+	return nil
+}
+
+// IsTurnstileTestSecret reports whether secret is one of Cloudflare's dummy
+// keys (which always pass or always fail) or is empty.
+func IsTurnstileTestSecret(secret string) bool {
+	secret = strings.TrimSpace(secret)
+	if secret == "" {
+		return true
+	}
+	for _, prefix := range []string{"1x0000", "2x0000", "3x0000"} {
+		if strings.HasPrefix(secret, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func GetConfig() *Config {

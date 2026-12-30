@@ -13,14 +13,15 @@ import (
 var ErrNotFound = errors.New("record not found")
 
 type AuthRepository struct {
-	db sqlx.DB
+	db *sqlx.DB
 }
 
-func NewAuthRepository(db sqlx.DB) *AuthRepository {
+func NewAuthRepository(db *sqlx.DB) *AuthRepository {
 	return &AuthRepository{db: db}
 }
 
-func (a *AuthRepository) CreateUser(ctx context.Context, user model.User) error {
+// UpsertUser inserts or refreshes a GitHub user and returns the stored row.
+func (a *AuthRepository) UpsertUser(ctx context.Context, user model.User) (*model.User, error) {
 	query := `
 		INSERT INTO users (github_id, login, avatar_url)
 		VALUES ($1, $2, $3)
@@ -28,9 +29,13 @@ func (a *AuthRepository) CreateUser(ctx context.Context, user model.User) error 
 			login = EXCLUDED.login,
 			avatar_url = EXCLUDED.avatar_url,
 			updated_at = now()
+		RETURNING id, github_id, login, avatar_url, created_at, updated_at
 	`
-	_, err := a.db.ExecContext(ctx, query, user.GithubID, user.Login, user.AvatarURL)
-	return err
+	var stored model.User
+	if err := a.db.GetContext(ctx, &stored, query, user.GithubID, user.Login, user.AvatarURL); err != nil {
+		return nil, err
+	}
+	return &stored, nil
 }
 
 func (a *AuthRepository) GetUserByGithubId(ctx context.Context, githubID int64) (*model.User, error) {
@@ -70,34 +75,25 @@ func (a *AuthRepository) DeleteUser(ctx context.Context, id int64) error {
 	return err
 }
 
-func (a *AuthRepository) UpdateUser(ctx context.Context, user model.User) error {
-	query := `
-		UPDATE users
-		SET login = $1, avatar_url = $2, updated_at = now()
-		WHERE id = $3
-	`
-	_, err := a.db.ExecContext(ctx, query, user.Login, user.AvatarURL, user.ID)
-	return err
-}
-
 func (a *AuthRepository) CreateSession(ctx context.Context, session model.Session) error {
 	query := `
 		INSERT INTO sessions (token_hash, user_id, user_agent, expires_at)
 		VALUES ($1, $2, $3, $4)
-		ON CONFLICT DO NOTHING
 	`
 	_, err := a.db.ExecContext(ctx, query, sessionHash(session), session.UserID, session.UserAgent, session.ExpiresAt)
 	return err
 }
 
-func (a *AuthRepository) GetSessionById(ctx context.Context, sessionID string) (*model.Session, error) {
+// GetSessionByToken looks up a session by the raw cookie token. Expired
+// sessions are reported as ErrNotFound.
+func (a *AuthRepository) GetSessionByToken(ctx context.Context, token string) (*model.Session, error) {
 	query := `
 		SELECT token_hash, user_id, user_agent, created_at, expires_at
 		FROM sessions
-		WHERE token_hash = $1
+		WHERE token_hash = $1 AND expires_at > now()
 	`
 	var session model.Session
-	if err := a.db.GetContext(ctx, &session, query, hashToken(sessionID)); err != nil {
+	if err := a.db.GetContext(ctx, &session, query, hashToken(token)); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -106,19 +102,18 @@ func (a *AuthRepository) GetSessionById(ctx context.Context, sessionID string) (
 	return &session, nil
 }
 
-func (a *AuthRepository) DeleteSession(ctx context.Context, sessionID string) error {
-	_, err := a.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = $1`, hashToken(sessionID))
+func (a *AuthRepository) DeleteSession(ctx context.Context, token string) error {
+	_, err := a.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = $1`, hashToken(token))
 	return err
 }
 
-func (a *AuthRepository) UpdateSession(ctx context.Context, session model.Session) error {
-	query := `
-		UPDATE sessions
-		SET user_id = $1, user_agent = $2, expires_at = $3
-		WHERE token_hash = $4
-	`
-	_, err := a.db.ExecContext(ctx, query, session.UserID, session.UserAgent, session.ExpiresAt, sessionHash(session))
-	return err
+// DeleteExpiredSessions removes sessions past their expiry and returns how many were deleted.
+func (a *AuthRepository) DeleteExpiredSessions(ctx context.Context) (int64, error) {
+	result, err := a.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= now()`)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 func hashToken(token string) []byte {

@@ -34,13 +34,17 @@ paths:
         - Auth
       operationId: login
       summary: Start GitHub OAuth
-      description: Sets the `oauth_state` cookie and redirects to GitHub.
+      description: Sets the `oauth_state` cookie and redirects to GitHub. When Turnstile is enabled the token must be sent as the `cf-turnstile-response` query parameter (or header), exactly as for POST.
+      parameters:
+        - $ref: "#/components/parameters/TurnstileToken"
       responses:
         "302":
           description: Redirect to GitHub authorization
           headers:
             Location:
               $ref: "#/components/headers/Location"
+        "428":
+          $ref: "#/components/responses/TurnstileRequired"
         "500":
           $ref: "#/components/responses/InternalError"
     post:
@@ -90,12 +94,20 @@ paths:
             type: string
       responses:
         "303":
-          description: Login succeeded
+          description: |
+            On success, redirects to `FRONTEND_URL` with the session cookie set.
+            On failure, redirects to `FRONTEND_URL/login?error=<code>` where `code` is
+            one of `access_denied`, `invalid_request`, `invalid_state`,
+            `github_unavailable`, or `login_failed`.
           headers:
             Location:
               $ref: "#/components/headers/Location"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          description: Only when `FRONTEND_URL` is not an absolute URL; failures are otherwise redirects.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "502":
           $ref: "#/components/responses/BadGateway"
         "500":
@@ -127,12 +139,20 @@ paths:
             type: string
       responses:
         "303":
-          description: Login succeeded
+          description: |
+            On success, redirects to `FRONTEND_URL` with the session cookie set.
+            On failure, redirects to `FRONTEND_URL/login?error=<code>` where `code` is
+            one of `access_denied`, `invalid_request`, `invalid_state`,
+            `github_unavailable`, or `login_failed`.
           headers:
             Location:
               $ref: "#/components/headers/Location"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          description: Only when `FRONTEND_URL` is not an absolute URL; failures are otherwise redirects.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "502":
           $ref: "#/components/responses/BadGateway"
         "500":
@@ -221,8 +241,8 @@ paths:
         - Labs
       operationId: listLabs
       summary: List available labs
-      security:
-        - cookieAuth: []
+      description: Public; no session is needed to browse the catalogue.
+      security: []
       responses:
         "200":
           description: Labs
@@ -232,8 +252,88 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/Lab"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /v1/labs/{id}:
+    parameters:
+      - $ref: "#/components/parameters/LabId"
+    get:
+      tags:
+        - Labs
+      operationId: getLab
+      summary: Get one lab
+      description: Public; no session is needed.
+      security: []
+      responses:
+        "200":
+          description: Lab
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Lab"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /v1/runs:
+    get:
+      tags:
+        - Runs
+      operationId: listUserRuns
+      summary: List the caller's runs across all labs
+      description: Newest first.
+      security:
+        - cookieAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Maximum runs to return (1-100, default 100)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        "200":
+          description: Runs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/LabRun"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /v1/runs/{runID}:
+    parameters:
+      - $ref: "#/components/parameters/RunId"
+    get:
+      tags:
+        - Runs
+      operationId: findRun
+      summary: Get one of the caller's runs by id alone
+      description: For clients that know a run id but not its lab; `lab_id` in the response gives the lab-scoped URLs.
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Run
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LabRun"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
   /v1/labs/{id}/runs:
@@ -250,7 +350,7 @@ paths:
       parameters:
         - $ref: "#/components/parameters/TurnstileToken"
       requestBody:
-        required: true
+        required: false
         content:
           application/json:
             schema:
@@ -268,6 +368,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/ActiveRunExists"
         "428":
           $ref: "#/components/responses/TurnstileRequired"
         "500":
@@ -277,6 +379,7 @@ paths:
         - Runs
       operationId: listRuns
       summary: List the caller's runs for a lab
+      description: Returns up to 100 of the caller's most recent runs of this lab only. Unknown labs are `404`.
       security:
         - cookieAuth: []
       responses:
@@ -290,6 +393,8 @@ paths:
                   $ref: "#/components/schemas/LabRun"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
   /v1/labs/{id}/runs/{runID}:
@@ -355,10 +460,13 @@ paths:
       summary: Stream run events with Server-Sent Events
       description: |
         Replays the API instance's hub history, then streams live events. The worker
-        publishes status, output, result, and error events to a RabbitMQ fanout
+        publishes status, output, result, and failed events to a RabbitMQ fanout
         exchange; the API mirrors them into the local SSE hub. `ping` is generated by
         the API every 25 seconds. The response stays open until the run finishes or
-        the client disconnects.
+        the client disconnects. The terminal `result` (passed) or `failed` event
+        carries the run's full output, which replaces the streamed chunks. The
+        failure event is deliberately not named `error`, which browsers would also
+        deliver to `EventSource.onerror`.
       security:
         - cookieAuth: []
       responses:
@@ -381,6 +489,7 @@ paths:
                   data: > test 1: echo hello
 
                   event: result
+                  data: > test 1: echo hello
                   data: hello
         "400":
           $ref: "#/components/responses/BadRequest"
@@ -442,7 +551,13 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
     NotFound:
-      description: Resource not found or not owned by the caller
+      description: Resource not found, not owned by the caller, or (for run routes) not part of the lab in the path
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ActiveRunExists:
+      description: The caller already has `LAB_MAX_ACTIVE_RUNS` queued or running runs (`error` is `active_run_exists`)
       content:
         application/json:
           schema:
@@ -523,8 +638,7 @@ components:
           example: octocat/Hello-World
     CreateRunRequest:
       type: object
-      required:
-        - github_repo
+      description: The body is optional. Without `github_repo` the caller's saved repository is used; a provided `github_repo` is used for this run only and does not change the saved repository.
       properties:
         github_repo:
           type: string

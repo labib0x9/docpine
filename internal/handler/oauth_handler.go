@@ -3,6 +3,8 @@ package handler
 import (
 	"errors"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -19,11 +21,16 @@ const (
 type AuthHandler struct {
 	srv           service.AuthService
 	secureCookies bool
+	frontendURL   string
 }
 
-func NewAuthHandler(srv service.AuthService, secure ...bool) *AuthHandler {
-	secureCookies := len(secure) > 0 && secure[0]
-	return &AuthHandler{srv: srv, secureCookies: secureCookies}
+// NewAuthHandler builds the OAuth handlers. frontendURL is where the browser
+// is sent after a successful login; it defaults to "/".
+func NewAuthHandler(srv service.AuthService, secureCookies bool, frontendURL string) *AuthHandler {
+	if frontendURL == "" {
+		frontendURL = "/"
+	}
+	return &AuthHandler{srv: srv, secureCookies: secureCookies, frontendURL: frontendURL}
 }
 
 func (h *AuthHandler) Login(c *gin.Context) {
@@ -38,36 +45,62 @@ func (h *AuthHandler) Login(c *gin.Context) {
 
 func (h *AuthHandler) Callback(c *gin.Context) {
 	if providerError, ok := c.GetQuery("error"); ok {
-		c.JSON(http.StatusBadRequest, map[string]string{"error": providerError})
+		code := "login_failed"
+		if providerError == "access_denied" {
+			code = "access_denied"
+		}
+		h.callbackError(c, http.StatusBadRequest, code, providerError)
 		return
 	}
 	code, state := c.Query("code"), c.Query("state")
 	if code == "" || state == "" {
-		c.JSON(http.StatusBadRequest, map[string]string{"error": "missing code or state"})
+		h.callbackError(c, http.StatusBadRequest, "invalid_request", "missing code or state")
 		return
 	}
 	cookie, err := c.Request.Cookie(stateCookieName)
 	h.clearCookie(c, stateCookieName)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid oauth state"})
+		h.callbackError(c, http.StatusBadRequest, "invalid_state", "invalid oauth state")
 		return
 	}
-
-	session, err := h.srv.Callback(c.Request.Context(), cookie, code, state, sessionTTL)
+	session, err := h.srv.Callback(c.Request.Context(), service.CallbackInput{
+		StateCookie: cookie.Value,
+		Code:        code,
+		State:       state,
+		UserAgent:   c.Request.UserAgent(),
+		SessionTTL:  sessionTTL,
+	})
 	if err != nil {
 		switch {
-		case errors.Is(err, service.ErrInvalidAuthState),
-			errors.Is(err, service.ErrFailedToCompleteGitHubLogin),
+		case errors.Is(err, service.ErrInvalidAuthState):
+			h.callbackError(c, http.StatusBadRequest, "invalid_state", err.Error())
+		case errors.Is(err, service.ErrFailedToCompleteGitHubLogin),
 			errors.Is(err, service.ErrFailedToLoadGitHubProfile):
-			c.JSON(http.StatusBadGateway, map[string]string{"error": err.Error()})
+			h.callbackError(c, http.StatusBadGateway, "github_unavailable", err.Error())
 		default:
-			c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			h.callbackError(c, http.StatusInternalServerError, "login_failed", service.ErrFailedToCreateSession.Error())
 		}
 		return
 	}
 
 	c.SetCookieData(h.cookie(sessionCookieName, session, int(sessionTTL.Seconds())))
-	c.Redirect(http.StatusSeeOther, "/")
+	c.Redirect(http.StatusSeeOther, h.frontendURL)
+}
+
+// callbackError sends the browser back to the frontend's login page with a
+// short error code, since the callback is a top-level navigation and a JSON
+// body would strand the user on the API origin. Without a configured
+// frontend URL it falls back to JSON.
+func (h *AuthHandler) callbackError(c *gin.Context, status int, code, message string) {
+	target, err := url.Parse(h.frontendURL)
+	if err != nil || !target.IsAbs() {
+		c.JSON(status, map[string]string{"error": message})
+		return
+	}
+	target.Path = strings.TrimSuffix(target.Path, "/") + "/login"
+	target.RawQuery = url.Values{"error": {code}}.Encode()
+	target.Fragment = ""
+	c.Redirect(http.StatusSeeOther, target.String())
 }
 
 func (h *AuthHandler) Logout(c *gin.Context) {

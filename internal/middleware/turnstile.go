@@ -3,7 +3,6 @@ package middleware
 import (
 	"errors"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/labib0x9/docpine/internal/abuse"
@@ -20,7 +19,9 @@ func Turnstile(validator *abuse.TurnstileValidator) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusPreconditionRequired, map[string]string{"error": "turnstile token is required"})
 			return
 		}
-		if err := validator.Verify(c.Request.Context(), token, clientIP(c)); err != nil {
+		// c.ClientIP honours the engine's trusted proxies / trusted platform
+		// (e.g. Cloudflare), so a client cannot spoof its address with headers.
+		if err := validator.Verify(c.Request.Context(), token, c.ClientIP()); err != nil {
 			if errors.Is(err, abuse.ErrTurnstileMissing) {
 				c.AbortWithStatusJSON(http.StatusPreconditionRequired, map[string]string{"error": "turnstile token is required"})
 				return
@@ -40,11 +41,4 @@ func turnstileToken(c *gin.Context) string {
 		return token
 	}
 	return c.PostForm("cf-turnstile-response")
-}
-
-func clientIP(c *gin.Context) string {
-	if forwarded := c.GetHeader("CF-Connecting-IP"); forwarded != "" {
-		return strings.TrimSpace(strings.Split(forwarded, ",")[0])
-	}
-	return c.ClientIP()
 }

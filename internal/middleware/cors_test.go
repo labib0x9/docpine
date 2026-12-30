@@ -60,3 +60,14 @@ func TestCorsHandlesPreflight(t *testing.T) {
 		t.Fatal("missing allow methods")
 	}
 }
+
+func TestCorsIgnoresWildcard(t *testing.T) {
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.Header.Set("Origin", "https://evil.example")
+	recorder := httptest.NewRecorder()
+	newCorsEngine([]string{"*"}).ServeHTTP(recorder, request)
+
+	if got := recorder.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("allow origin = %q; want empty for wildcard config", got)
+	}
+}

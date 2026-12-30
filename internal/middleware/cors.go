@@ -9,11 +9,11 @@ import (
 
 func Cors(allowedOrigins []string) gin.HandlerFunc {
 	allowed := make(map[string]struct{}, len(allowedOrigins))
-	allowAll := false
 	for _, origin := range allowedOrigins {
 		origin = strings.TrimSpace(origin)
-		if origin == "*" {
-			allowAll = true
+		// A wildcard is never honoured: reflecting any origin while allowing
+		// credentials would let every site make authenticated requests.
+		if origin == "" || origin == "*" {
 			continue
 		}
 		allowed[origin] = struct{}{}
@@ -22,8 +22,7 @@ func Cors(allowedOrigins []string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		origin := c.GetHeader("Origin")
 		if origin != "" {
-			_, ok := allowed[origin]
-			if ok || allowAll {
+			if _, ok := allowed[origin]; ok {
 				c.Header("Access-Control-Allow-Origin", origin)
 				c.Header("Access-Control-Allow-Credentials", "true")
 			}
