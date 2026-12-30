@@ -114,6 +114,22 @@ All `/v1` endpoints except auth and the public `GET /v1/labs` and `GET /v1/labs/
 
 `LAB_*` settings are used by the worker only, except `LAB_MAX_ACTIVE_RUNS` and `LAB_RUN_TIMEOUT`, which the API also reads (runs older than twice the timeout plus five minutes stop counting toward the limit, so a crashed worker cannot lock a user out). `RUNTIME_NAME`, `SESSION_TTL`, `RATE_LIMIT_*`, and Firecracker/gVisor settings from the previous sandbox design are no longer used.
 
+## GitHub Oauth App
+
+Create a github oauth app and config these two `.env` variables.
+
+```
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=
+```
+
+Also, exactly set these in the app.
+
+```
+Redirect URI = http://localhost:8080/v1/auth/callback
+Homepage URL = https://docpine-frontend.vercel.app
+```
+
 ## Worker behavior
 
 - The worker is a separate binary (`cmd/worker`) and consumes jobs with prefetch 1.
