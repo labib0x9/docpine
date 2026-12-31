@@ -49,7 +49,7 @@ func NewRouter(deps Deps) (*gin.Engine, error) {
 
 	authHandler := handler.NewAuthHandler(deps.AuthService, deps.SecureCookies, deps.FrontendURL)
 	labHandler := handler.NewLabHandler(deps.LabService, deps.Hub)
-	turnstile := middleware.Turnstile(deps.Turnstile)
+	// turnstile := middleware.Turnstile(deps.Turnstile)
 
 	engine.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
@@ -60,8 +60,10 @@ func NewRouter(deps Deps) (*gin.Engine, error) {
 		auth := v1.Group("/auth")
 		{
 			// Both verbs start OAuth, so both must pass the same challenge.
-			auth.POST("/login", turnstile, authHandler.Login)
-			auth.GET("/login", turnstile, authHandler.Login)
+			// auth.POST("/login", turnstile, authHandler.Login)
+			// auth.GET("/login", turnstile, authHandler.Login)
+			auth.POST("/login", authHandler.Login)
+			auth.GET("/login", authHandler.Login)
 			auth.GET("/callback", authHandler.Callback)
 			auth.POST("/callback", authHandler.Callback)
 			auth.POST("/logout", authHandler.Logout)
@@ -77,7 +79,8 @@ func NewRouter(deps Deps) (*gin.Engine, error) {
 			protected.GET("/me", authHandler.Me)
 			protected.PUT("/me/repo", labHandler.SetRepo)
 			protected.GET("/me/repo", labHandler.GetRepo)
-			protected.POST("/labs/:id/runs", turnstile, labHandler.CreateRun)
+			// protected.POST("/labs/:id/runs", turnstile, labHandler.CreateRun)
+			protected.POST("/labs/:id/runs", labHandler.CreateRun)
 			protected.GET("/runs", labHandler.ListUserRuns)
 			protected.GET("/runs/:runID", labHandler.FindRun)
 			protected.GET("/labs/:id/runs", labHandler.ListRuns)

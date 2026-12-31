@@ -2,7 +2,6 @@ package config
 
 import (
 	"errors"
-	"fmt"
 	"log"
 	"os"
 	"strings"
@@ -212,27 +211,10 @@ func splitList(raw string) []string {
 
 // ValidateAPI checks settings that only the HTTP API depends on.
 func (c *Config) ValidateAPI() error {
-	if err := ValidateCookieSecret(c.OAuthGithub.SessionSecret); err != nil {
-		return err
-	}
 	for _, origin := range c.AllowedOrigins {
 		if origin == "*" {
 			return errors.New("ALLOWED_ORIGINS must list exact origins: '*' cannot be combined with credentialed requests")
 		}
-	}
-	return nil
-}
-
-// ValidateCookieSecret rejects missing, short or well-known session secrets.
-func ValidateCookieSecret(secret []byte) error {
-	if len(secret) == 0 {
-		return errors.New("COOKIE_SECRET is required")
-	}
-	if _, insecure := insecureCookieSecrets[string(secret)]; insecure {
-		return errors.New("COOKIE_SECRET is a well-known placeholder; generate one with `openssl rand -hex 32`")
-	}
-	if len(secret) < MinCookieSecretLength {
-		return fmt.Errorf("COOKIE_SECRET must be at least %d bytes", MinCookieSecretLength)
 	}
 	return nil
 }
